@@ -12,7 +12,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#9fd8ff;font-family:sy
 <script type="module">
 import * as THREE from 'three';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
-import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ================= TWEAK ME ================= */
 const CFG = {
@@ -24,6 +24,7 @@ const CFG = {
   BOUNCE: 0.0,         // Head bounce off surfaces (0 = none, 0.5 = bouncy).
   MAX_SPEED: 14,       // Speed cap (m/s).
   HAND_R: 0.08,        // Hand collision radius.
+  MONKEYS: 8,          // How many wandering monkeys. 0 = none.
   SHADOWS: true,       // Baked sun shadows (rendered once, free per-frame). Set false if the frame rate drops.
   HEAD_R: 0.2,         // Head collision radius.
   BODY_R: 0.16,        // Torso collision radius (two spheres below the head). Set to 0 to disable body collisions.
@@ -325,14 +326,375 @@ const ffGeo = new THREE.BufferGeometry(); ffGeo.setAttribute('position', new THR
 scene.add(new THREE.Points(ffGeo, new THREE.PointsMaterial({ color: 0xfff3a0, size: 0.12, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending })));
 renderer.shadowMap.needsUpdate = true;   // bake the static shadow map once
 
+// ---------- Gorilla-Tag-style NPC players: round head + big eyes, capsule torso (like yours), long arms, big hands, no legs ----------
+const pp = new THREE.Vector3(), mp = new THREE.Vector3(), _a = new THREE.Vector3(), _b = new THREE.Vector3();
+// Low-poly, flat-shaded Gorilla-Tag-style monkey: blocky dark body, grey mottled chest patch, dark hooded head,
+// grey rings round the eyes + grey muzzle, thick faceted arms, big hands with long fingers. Everything static is merged into few meshes.
+const ni = g => (g.index ? g.toNonIndexed() : g);
+const tint = (geo, hex) => { geo = ni(geo); const c = new THREE.Color(hex), n = geo.attributes.position.count, a = new Float32Array(n * 3); for (let i = 0; i < n; i++) a.set([c.r, c.g, c.b], i * 3); geo.setAttribute('color', new THREE.BufferAttribute(a, 3)); return geo; };
+const gTorso = new THREE.BoxGeometry(0.8, 0.85, 0.5); { const p = gTorso.attributes.position; for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * (p.getY(i) > 0 ? 1.12 : 0.75)); }   // wide shoulders, narrower belly
+const gHead = new THREE.IcosahedronGeometry(0.36, 1).scale(1.15, 1, 1.02);      // big hooded head
+const GREY = 0x9a9ca8, DARK = 0x0d0d10;
+const gFaceD = mergeGeometries([
+  ...[-1, 1].flatMap(sx => [
+    tint(new THREE.CylinderGeometry(0.088, 0.088, 0.04, 10).rotateX(Math.PI / 2).translate(sx * 0.1, 0.06, 0.29), GREY),            // grey ring round each eye
+    tint(new THREE.CylinderGeometry(0.052, 0.052, 0.04, 10).rotateX(Math.PI / 2).translate(sx * 0.1, 0.06, 0.306), DARK),           // dark eye
+    tint(new THREE.CylinderGeometry(0.015, 0.015, 0.04, 6).rotateX(Math.PI / 2).translate(sx * 0.1 + 0.018, 0.082, 0.326), 0xffffff), // highlight
+    tint(new THREE.BoxGeometry(0.02, 0.012, 0.02).translate(sx * 0.026, -0.045, 0.383), DARK)]),                                      // nostrils
+  tint(new THREE.BoxGeometry(0.13, 0.1, 0.05).translate(0, 0.02, 0.285), GREY),                                                     // bridge between the eyes
+  tint(new THREE.IcosahedronGeometry(0.105, 1).scale(1.1, 1.1, 0.85).translate(0, -0.075, 0.3), GREY),                              // muzzle
+  tint(new THREE.BoxGeometry(0.1, 0.012, 0.012).translate(0, -0.135, 0.372), DARK),                                                 // mouth
+  tint(new THREE.BoxGeometry(0.34, 0.04, 0.06).translate(0, 0.15, 0.285), 0x151821)]).scale(1.2, 1.2, 1.2);   // scaled to match the head                                             // brow ridge
+const gUpper = mergeGeometries([new THREE.BoxGeometry(0.3, 0.2, 0.3).translate(0, 1.15, 0), new THREE.BoxGeometry(0.96, 0.2, 0.5).translate(0, 1.1, -0.02),
+  new THREE.BoxGeometry(0.3, 0.3, 0.42).translate(-0.43, 1.0, 0), new THREE.BoxGeometry(0.3, 0.3, 0.42).translate(0.43, 1.0, 0)].map(ni));   // neck, trapezius, square shoulders
+const gHandN = mergeGeometries([new THREE.BoxGeometry(0.24, 0.1, 0.24), ...[0, 1, 2, 3].map(f => new THREE.BoxGeometry(0.048, 0.05, 0.22).translate((f - 1.5) * 0.06, 0, 0.2))].map(ni));
+const gArm = new THREE.CylinderGeometry(0.14, 0.2, 1, 6).translate(0, 0.5, 0);      // thick faceted arm, wide at the shoulder
+const gBlob = new THREE.CircleGeometry(0.6, 16).rotateX(-Math.PI / 2);
+const mBlob = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
+const mFace = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, flatShading: true });
+let chestMat = null;
+function chest() {                // mottled grey chest patch (shared by every monkey; transparent outside the patch)
+  if (chestMat) return chestMat;
+  const c = document.createElement('canvas'); c.width = c.height = 512; const g = c.getContext('2d');
+  g.fillStyle = '#8e919c'; g.beginPath(); g.moveTo(80, 30); g.lineTo(496, 30); g.lineTo(480, 492); g.lineTo(96, 492); g.closePath(); g.fill();
+  g.save(); g.clip();
+  for (let i = 0; i < 1400; i++) { g.fillStyle = i % 2 ? 'rgba(175,178,190,0.45)' : 'rgba(95,98,110,0.4)'; const r = 2 + Math.random() * 6; g.fillRect(Math.random() * 512, Math.random() * 512, r, r); }
+  g.restore();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return (chestMat = new THREE.MeshStandardMaterial({ map: t, alphaTest: 0.5, roughness: 0.9, polygonOffset: true, polygonOffsetFactor: -2 }));
+}
+const gChest = new THREE.PlaneGeometry(0.76, 0.76);
+const NPC_COLORS = [0x2e3444, 0x3a6ea5, 0xe0483e, 0xff9f1c, 0x2ec4b6, 0x8e5bd9, 0xff6fae, 0x59c24a];   // first = classic dark slate gorilla
+const HOP_T = 0.6, monkeys = [];
+function makeMonkey(i) {
+  const root = new THREE.Group(), m = new THREE.Group(); root.add(m);
+  const hex = NPC_COLORS[i % NPC_COLORS.length], mt = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.85, flatShading: true });
+  const part = (g, mat) => { const o = new THREE.Mesh(g, mat); o.receiveShadow = true; o.frustumCulled = false; m.add(o); return o; };
+  const blob = new THREE.Mesh(gBlob, mBlob); blob.position.y = 0.03; root.add(blob);
+  const torso = part(gTorso, mt); torso.position.y = 0.72;
+  const ch = part(gChest, chest()); ch.position.set(0, 0.72, 0.256);
+  part(gUpper, mt);
+  const head = new THREE.Group(); head.position.set(0, 1.4, 0.06); m.add(head);
+  const hm = new THREE.Mesh(gHead, mt); hm.receiveShadow = true; head.add(hm); head.add(new THREE.Mesh(gFaceD, mFace));
+  const arms = [part(gArm, mt), part(gArm, mt)], hands = [part(gHandN, mt), part(gHandN, mt)];
+  const sp = freeSpot(0.5) || [0, -40], tg = freeSpot() || sp;
+  const wr = [new THREE.Object3D(), new THREE.Object3D()]; wr.forEach(o => m.add(o));        // wrist proxies (follow the end of each arm)
+  const k = { mt, chest: ch, wr, has: { head: true, arm: [true, true], hand: [true, true] }, hp: 100, cd: [0, 0], pulls: [], stumps: [], ov: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], ovOn: [false, false, false], dead: false, deadT: 0, dying: 0, root, m, head, torso, arms, hands, x: sp[0], z: sp[1], tx: tg[0], tz: tg[1], yaw: Math.random() * 6.28, phase: Math.random() * 6, amp: 0, y: 0, vx: 0, vy: 0, vz: 0, fly: false, held: null, scare: 0, flail: 0, wait: Math.random() * 2, timer: 6 + Math.random() * 4, hop: 0 };
+  root.position.set(k.x, 0, k.z); root.rotation.order = 'YXZ'; scene.add(root); return k;
+}
+for (let i = 0; i < CFG.MONKEYS; i++) monkeys.push(makeMonkey(i));
+function poseArms(k, air) {       // arms + hands: knuckle-run cycle, arms thrown up while airborne / held
+  for (let h = 0; h < 2; h++) {                                // hands alternate: swing forward (lifted), plant, push back
+    if (!k.has.arm[h]) continue;
+    const side = h ? 1 : -1, ph = k.phase + h * Math.PI;
+    let hz = 0.15 + Math.sin(ph) * 0.5 * k.amp, wy = 0.06 + Math.max(0, Math.cos(ph)) * 0.35 * k.amp;
+    hz += (0.35 - hz) * air; wy += (0.85 - wy) * air;          // in the air: arms up and forward
+    _a.set(side * 0.43, 1.0, 0); _b.set(side * 0.53, wy - k.m.position.y, hz);
+    if (k.ovOn[h]) _b.copy(k.ov[h]);                              // being pulled: arm stretches to your hand
+    _b.sub(_a); const len = _b.length() || 1;
+    k.arms[h].position.copy(_a); k.arms[h].scale.set(1, len, 1); k.arms[h].quaternion.setFromUnitVectors(_up, _b.divideScalar(len));
+    k.wr[h].position.copy(_a).addScaledVector(_b, len);
+    if (k.has.hand[h]) k.hands[h].position.copy(k.wr[h].position);
+  }
+}
+function poseHead(k) { if (k.has.head) { if (k.ovOn[2]) k.head.position.copy(k.ov[2]); else k.head.position.set(0, 1.4, 0.06 + 0.1 * k.amp); } }
+// ================= GORE: tearable body parts, blood, splats, chunks, gibs =================
+const mBlood = new THREE.MeshStandardMaterial({ color: 0x8a0b0b, roughness: 0.25 }), mBone = new THREE.MeshStandardMaterial({ color: 0xece5d0, roughness: 0.6 }), mMeat = new THREE.MeshStandardMaterial({ color: 0xb01c1c, roughness: 0.35 });
+const gCap = new THREE.SphereGeometry(0.1, 10, 6).scale(1, 0.45, 1), gBone = new THREE.CylinderGeometry(0.022, 0.03, 0.16, 6).translate(0, 0.08, 0), gCube = new THREE.BoxGeometry(1, 1, 1);
+const _w = new THREE.Vector3(), _dv = new THREE.Vector3(), _t = new THREE.Vector3(), _s0 = new THREE.Vector3(), _s1 = new THREE.Vector3(), _d2 = new THREE.Vector3(), _tv = new THREE.Vector3(), _pl = new THREE.Vector3();
+const ZERO = new THREE.Vector3(), SOCK_HEAD = new THREE.Vector3(0, 1.3, 0), BLOODC = new THREE.Color(0x7a0a0a), zeroM = new THREE.Matrix4().makeScale(0, 0, 0);
+const BP = 700, bp = new Float32Array(BP * 7), bpMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.035, 0.035, 0.035), new THREE.MeshBasicMaterial({ color: 0xa30a0a }), BP);   // blood droplets: x y z vx vy vz life
+const SPL = 400, splMesh = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 10).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x6e0808, polygonOffset: true, polygonOffsetFactor: -3 }), SPL);   // blood splats on the ground
+for (let i = 0; i < BP; i++) bpMesh.setMatrixAt(i, zeroM); for (let i = 0; i < SPL; i++) splMesh.setMatrixAt(i, zeroM);
+bpMesh.frustumCulled = splMesh.frustumCulled = false; scene.add(bpMesh, splMesh);
+let bpI = 0, splI = 0;
+function blood(x, y, z, dx, dy, dz, n, spread, speed) {
+  for (let i = 0; i < n; i++) {
+    const o = (bpI++ % BP) * 7, sp = speed * (0.4 + Math.random() * 0.9);
+    bp[o] = x; bp[o + 1] = y; bp[o + 2] = z; bp[o + 3] = dx * sp + (Math.random() - 0.5) * spread; bp[o + 4] = dy * sp + (Math.random() - 0.3) * spread; bp[o + 5] = dz * sp + (Math.random() - 0.5) * spread; bp[o + 6] = 2.5;
+  }
+}
+function splat(x, z, r) {
+  dm.position.set(x, 0.03 + (splI % 5) * 0.002, z); dm.rotation.set(0, Math.random() * 6, 0); dm.scale.set(r * (0.7 + Math.random() * 0.6), 1, r * (0.7 + Math.random() * 0.6)); dm.updateMatrix();
+  splMesh.setMatrixAt(splI++ % SPL, dm.matrix); splMesh.instanceMatrix.needsUpdate = true;
+}
+function updateBlood(dt) {
+  let any = false;
+  for (let i = 0; i < BP; i++) {
+    const o = i * 7; if (bp[o + 6] <= 0) continue; any = true;
+    bp[o + 4] -= 9.5 * dt; bp[o] += bp[o + 3] * dt; bp[o + 1] += bp[o + 4] * dt; bp[o + 2] += bp[o + 5] * dt; bp[o + 6] -= dt;
+    if (bp[o + 1] <= 0.02) { bp[o + 6] = 0; splat(bp[o], bp[o + 2], 0.06 + Math.random() * 0.2); bpMesh.setMatrixAt(i, zeroM); continue; }
+    if (bp[o + 6] <= 0) { bpMesh.setMatrixAt(i, zeroM); continue; }
+    dm.position.set(bp[o], bp[o + 1], bp[o + 2]); dm.rotation.set(0, 0, 0); dm.scale.set(1, 1, 1); dm.updateMatrix(); bpMesh.setMatrixAt(i, dm.matrix);
+  }
+  if (any) bpMesh.instanceMatrix.needsUpdate = true;
+}
+// sound: filtered noise burst + low thump (needs a user gesture to unlock)
+let ac; const audio = () => { if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); };
+vrBtn.addEventListener('click', audio); addEventListener('pointerdown', audio); addEventListener('keydown', audio);
+function sfx(kind) {
+  if (!ac) return; const t = ac.currentTime, len = kind === 'gib' ? 0.6 : kind === 'punch' ? 0.2 : 0.35, buf = ac.createBuffer(1, Math.floor(ac.sampleRate * len), ac.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2);
+  const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain(), o = ac.createOscillator(), og = ac.createGain();
+  src.buffer = buf; f.type = 'lowpass'; f.frequency.value = kind === 'gib' ? 500 : 900; g.gain.value = 0.7; src.connect(f); f.connect(g); g.connect(ac.destination); src.start(t);
+  o.type = 'sine'; o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.25); og.gain.setValueAtTime(0.5, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.3); o.connect(og); og.connect(ac.destination); o.start(t); o.stop(t + 0.32);
+}
+// loose body parts / gibs with simple physics; you can pick them up and throw them
+const chunks = [];
+function addChunk(o, v, r, bleed) {
+  if (chunks.length > 90) { const old = chunks.shift(); if (old.hold) old.hold.chunk = null; scene.remove(old.o); }
+  const c = { o, v: new THREE.Vector3().copy(v), w: new THREE.Vector3((Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10), r, hold: null, bleed, rest: false };
+  chunks.push(c); return c;
+}
+function updateChunks(dt) {
+  for (const c of chunks) {
+    if (c.hold) { c.o.position.copy(c.hold.W); continue; }
+    if (c.bleed > 0) { c.bleed -= dt; if (Math.random() < dt * 30) blood(c.o.position.x, c.o.position.y, c.o.position.z, 0, 0.2, 0, 1, 1, 0.5); }
+    if (c.rest) continue;
+    c.v.y -= CFG.GRAVITY * dt; c.o.position.addScaledVector(c.v, dt); c.o.rotation.x += c.w.x * dt; c.o.rotation.y += c.w.y * dt; c.o.rotation.z += c.w.z * dt;
+    let ground = false; _t.copy(c.o.position);
+    for (const k of cols) { const d = hitCol(k, _t, c.r); if (d > 0) { c.o.position.addScaledVector(_n, d); _t.copy(c.o.position); const vn = c.v.dot(_n); if (vn < 0) c.v.addScaledVector(_n, -1.5 * vn); c.v.multiplyScalar(0.85); c.w.multiplyScalar(0.8); if (_n.y > 0.5) ground = true; } }
+    if (ground) { c.v.x *= 0.92; c.v.z *= 0.92; c.w.multiplyScalar(0.9); if (c.v.lengthSq() < 0.3) c.rest = true; }
+  }
+}
+function woundCap(parent, pos, dir) {   // red torn flesh + white bone stub
+  const g = new THREE.Group(); g.position.copy(pos); g.quaternion.setFromUnitVectors(_up, dir);
+  g.add(new THREE.Mesh(gCap, mBlood)); g.add(new THREE.Mesh(gBone, mBone)); parent.add(g); return g;
+}
+function ripHead(k, v) {
+  const G = new THREE.Group(); k.head.getWorldPosition(G.position); scene.add(G); G.updateMatrixWorld(true); G.attach(k.head); k.has.head = false;
+  woundCap(G, _t.set(0, -0.32, 0), _dv.set(0, -1, 0)); woundCap(k.m, SOCK_HEAD, _dv.set(0, 1, 0));
+  k.stumps.push({ o: k.m, p: SOCK_HEAD, d: new THREE.Vector3(0, 1, 0), t: 8, T: 8 });
+  return addChunk(G, v, 0.3, 3);
+}
+function ripArm(k, i, v) {              // the whole arm (and its hand) comes off at the shoulder
+  const a = k.arms[i], hasHand = k.has.hand[i], hd = hasHand ? k.hands[i] : k.wr[i], side = i ? 1 : -1;
+  k.root.updateMatrixWorld(true); a.getWorldPosition(_s0); hd.getWorldPosition(_s1);
+  const G = new THREE.Group(); G.position.copy(_s0).add(_s1).multiplyScalar(0.5); scene.add(G); G.updateMatrixWorld(true);
+  G.attach(a); if (hasHand) { G.attach(hd); k.has.hand[i] = false; } k.has.arm[i] = false;
+  woundCap(G, _t.copy(_s0).sub(G.position), _dv.copy(_s0).sub(_s1).normalize());
+  woundCap(k.m, _t.set(side * 0.43, 1.0, 0), _dv.set(side, 0, 0)); k.stumps.push({ o: k.m, p: new THREE.Vector3(side * 0.43, 1.0, 0), d: new THREE.Vector3(side, 0, 0), t: 8, T: 8 });
+  return addChunk(G, v, 0.3, 3);
+}
+function ripHand(k, i, v) {             // just the hand comes off at the wrist
+  const hd = k.hands[i], side = i ? 1 : -1; k.root.updateMatrixWorld(true);
+  const G = new THREE.Group(); hd.getWorldPosition(G.position); scene.add(G); G.updateMatrixWorld(true); G.attach(hd); k.has.hand[i] = false;
+  k.m.localToWorld(_t.set(side * 0.43, 1.0, 0)); _d2.copy(_t).sub(G.position).normalize();
+  woundCap(G, _t.copy(_d2).multiplyScalar(0.1), _d2); woundCap(k.wr[i], ZERO, _dv.set(0, -1, 0.3).normalize());
+  k.stumps.push({ o: k.wr[i], p: ZERO, d: new THREE.Vector3(0, -1, 0.3).normalize(), t: 8, T: 8 });
+  return addChunk(G, v, 0.18, 2.5);
+}
+function die(k) {
+  if (k.dead) return; k.dead = true; k.deadT = 0; k.pulls = [];
+  for (const h of hands) if (h.hold && h.hold.k === k && h.hold.part !== 'torso') h.hold = null;
+}
+function tear(k, p) {
+  const h = p.h, part = p.part, i = part === 'head' ? 2 : +part.slice(-1);
+  k.pulls = k.pulls.filter(q => q !== p); h.hold = null;
+  _tv.set(h.vel.x + vel.x, h.vel.y + vel.y, h.vel.z + vel.z);
+  const c = part === 'head' ? ripHead(k, _tv) : part.startsWith('arm') ? ripArm(k, i, _tv) : ripHand(k, i, _tv);
+  h.chunk = c; c.hold = h; c.v.set(0, 0, 0);
+  const st = k.stumps[k.stumps.length - 1]; _w.copy(st.p); st.o.updateWorldMatrix(true, false); st.o.localToWorld(_w); _dv.copy(h.W).sub(_w).normalize();
+  blood(_w.x, _w.y, _w.z, _dv.x, _dv.y + 0.3, _dv.z, 140, 3, 4);                                          // big spray
+  for (let q = 0; q < 4; q++) splat(k.x + (Math.random() - 0.5) * 1.6, k.z + (Math.random() - 0.5) * 1.6, 0.25 + Math.random() * 0.3);
+  sfx('rip'); haptic(h); h.blood = 1.5;                                                                    // your hands get bloody
+  if (!k.has.head) die(k); else if (!k.has.arm[0] && !k.has.arm[1]) k.dying = 6;                          // no head = dead, no arms = bleeds out
+}
+function gib(k) {                       // explode into pieces
+  k.root.updateMatrixWorld(true); k.m.localToWorld(_w.set(0, 0.8, 0)); const cx = _w.x, cy = _w.y, cz = _w.z;
+  for (const h of hands) if (h.hold && h.hold.k === k) h.hold = null;
+  k.held = null; k.fly = false; k.pulls = [];
+  const rv = () => _tv.set((Math.random() - 0.5) * 8, 2 + Math.random() * 5, (Math.random() - 0.5) * 8);
+  if (k.has.head) ripHead(k, rv());
+  for (let i = 0; i < 2; i++) { if (k.has.arm[i]) ripArm(k, i, rv()); else if (k.has.hand[i]) ripHand(k, i, rv()); }
+  const G = new THREE.Group(); G.position.set(cx, cy, cz); scene.add(G); G.updateMatrixWorld(true); G.attach(k.torso); G.attach(k.chest);
+  woundCap(G, _t.set(0, 0.42, 0), _dv.set(0, 1, 0)); woundCap(G, _t.set(0, -0.42, 0), _dv.set(0, -1, 0)); addChunk(G, rv(), 0.4, 4);
+  for (let i = 0; i < 16; i++) {
+    const m = new THREE.Mesh(gCube, i % 3 ? mMeat : k.mt), sc = 0.07 + Math.random() * 0.15; m.scale.set(sc, sc * (0.6 + Math.random()), sc); m.position.set(cx + (Math.random() - 0.5) * 0.5, cy + (Math.random() - 0.5) * 0.5, cz + (Math.random() - 0.5) * 0.5); m.rotation.set(Math.random() * 3, Math.random() * 3, 0); scene.add(m); addChunk(m, rv(), sc * 0.7, 1.5);
+  }
+  for (let i = 0; i < 5; i++) { const b = new THREE.Mesh(gBone, mBone); b.position.set(cx, cy, cz); b.rotation.set(Math.random() * 3, Math.random() * 3, 0); scene.add(b); addChunk(b, rv(), 0.1, 0); }
+  blood(cx, cy, cz, 0, 0.6, 0, 300, 5, 5); for (let i = 0; i < 8; i++) splat(cx + (Math.random() - 0.5) * 2.6, cz + (Math.random() - 0.5) * 2.6, 0.4 + Math.random() * 0.5);
+  sfx('gib'); scene.remove(k.root); const ix = monkeys.indexOf(k); if (ix >= 0) monkeys.splice(ix, 1);
+}
+function stumpBleed(k, dt) {            // each torn-off spot keeps spraying for a few seconds
+  for (let i = k.stumps.length - 1; i >= 0; i--) {
+    const s = k.stumps[i]; s.t -= dt; if (s.t <= 0) { k.stumps.splice(i, 1); continue; }
+    const n = dt * 70 * (s.t / s.T), cnt = Math.floor(n) + (Math.random() < n % 1 ? 1 : 0); if (!cnt) continue;
+    s.o.updateWorldMatrix(true, false); _w.copy(s.p); s.o.localToWorld(_w); _dv.copy(s.d).transformDirection(s.o.matrixWorld); blood(_w.x, _w.y, _w.z, _dv.x, _dv.y + 0.4, _dv.z, cnt, 1.2, 2.2);
+  }
+}
+function applyPulls(k) {                // parts you are holding stretch toward your hand and rip off when stretched too far
+  k.ovOn[0] = k.ovOn[1] = k.ovOn[2] = false;
+  for (const p of k.pulls.slice()) {
+    _pl.copy(p.h.W); k.m.worldToLocal(_pl); const i = p.part === 'head' ? 2 : +p.part.slice(-1);
+    if (i === 2) { if (_pl.distanceTo(SOCK_HEAD) > 0.8) { tear(k, p); continue; } k.ov[2].copy(_pl); k.ovOn[2] = true; }
+    else {
+      _a.set(i ? 0.43 : -0.43, 1.0, 0); const isArm = p.part.startsWith('arm');
+      if (_pl.distanceTo(_a) > (isArm ? 0.95 : 1.5)) { tear(k, p); continue; }
+      if (isArm) _pl.sub(_a).multiplyScalar(2).add(_a);
+      k.ov[i].copy(_pl); k.ovOn[i] = true;
+    }
+  }
+}
+function checkTorsoRip(k) {             // both hands on the body and pulled apart: it bursts
+  if (!k.held) return; let a = null, b = null;
+  for (const h of hands) if (h.hold && h.hold.k === k && h.hold.part === 'torso') { if (!a) a = h; else b = h; }
+  if (a && b && a.W.distanceTo(b.W) > 1.6) gib(k);
+}
+const PARTS = ['head', 'arm0', 'arm1', 'hand0', 'hand1', 'torso'], PR = { head: 0.5, hand: 0.38, arm: 0.42, torso: 0.7 };
+function partPos(k, part, out) {
+  if (part === 'head') return k.head.getWorldPosition(out);
+  if (part === 'torso') return k.m.localToWorld(out.set(0, 0.8, 0));
+  const i = +part.slice(-1); if (part[0] === 'h') return k.hands[i].getWorldPosition(out);
+  const e = k.has.hand[i] ? k.hands[i].position : k.wr[i].position; return k.m.localToWorld(out.copy(k.arms[i].position).add(e).multiplyScalar(0.5));
+}
+const alive = (k, part) => part === 'head' ? k.has.head : part === 'torso' ? true : part[0] === 'a' ? k.has.arm[+part.slice(-1)] : k.has.hand[+part.slice(-1)];
+function tryGrab(h) {                   // press ANY button: grab a loose part, or the nearest body part of a monkey
+  let bc = null, bd = 0.55;
+  for (const c of chunks) { if (c.hold) continue; const d = c.o.position.distanceTo(h.W); if (d < bd) { bd = d; bc = c; } }
+  if (bc) { bc.hold = h; h.chunk = bc; bc.rest = false; haptic(h); return; }
+  let bk = null, bp2 = null, bs = 1;
+  for (const k of monkeys) {
+    k.root.updateMatrixWorld(true);
+    for (const part of PARTS) {
+      if (!alive(k, part) || (part !== 'torso' && hands.some(q => q.hold && q.hold.k === k && q.hold.part === part))) continue;
+      const sc = partPos(k, part, _t).distanceTo(h.W) / PR[part.replace(/\d/, '')]; if (sc < bs) { bs = sc; bk = k; bp2 = part; }
+    }
+  }
+  if (!bk) return;
+  h.hold = { k: bk, part: bp2 }; haptic(h);
+  if (bp2 === 'torso') { if (!bk.held) { bk.held = h; bk.fly = false; } } else bk.pulls.push({ part: bp2, h });
+}
+function release(h) {                   // let go: thrown with your hand's speed
+  if (h.chunk) { const c = h.chunk; h.chunk = null; c.hold = null; c.rest = false; c.v.set(h.vel.x + vel.x, h.vel.y + vel.y, h.vel.z + vel.z).clampLength(0, 16); }
+  const p = h.hold; if (!p) return; h.hold = null; const k = p.k;
+  if (p.part === 'torso') {
+    if (k.held === h) {
+      const o = hands.find(q => q !== h && q.hold && q.hold.k === k && q.hold.part === 'torso');
+      if (o) k.held = o; else { k.held = null; k.fly = true; k.vx = h.vel.x + vel.x; k.vy = h.vel.y + vel.y; k.vz = h.vel.z + vel.z; const sp = Math.hypot(k.vx, k.vy, k.vz); if (sp > 16) { const f = 16 / sp; k.vx *= f; k.vy *= f; k.vz *= f; } }
+    }
+  } else k.pulls = k.pulls.filter(q => q.h !== h);
+}
+function handleGrabs() {
+  if (!renderer.xr.isPresenting) return;
+  for (const h of hands) {
+    if (!h.grip.visible) { if (h.hold || h.chunk) release(h); continue; }
+    const down = !!h.gp && h.gp.buttons.some(b => b.pressed);
+    if (down && !h.hold && !h.chunk) tryGrab(h); else if (!down && (h.hold || h.chunk)) release(h);
+  }
+}
+const PUNCH_R = { head: 0.4, hand: 0.3, arm: 0.35, torso: 0.6 };
+function punch(k, part, h, sp) {        // a fast hand hits a monkey: damage, blood, knockback; hard hits rip parts off; low health = death / explosion
+  _tv.set(h.vel.x + vel.x, h.vel.y + vel.y, h.vel.z + vel.z); const wl = _tv.length() || 1, vx = _tv.x, vy = _tv.y, vz = _tv.z, dx = vx / wl, dy = vy / wl, dz = vz / wl;
+  partPos(k, part, _w); const dmg = Math.min(60, (sp - 2.5) * 7), wasDead = k.dead; k.hp -= dmg;
+  blood(_w.x, _w.y, _w.z, dx, dy + 0.3, dz, 20 + (dmg * 1.5 | 0), 2.5, 2 + sp * 0.3);
+  if (dmg > 18) splat(k.x + (Math.random() - 0.5) * 1.2, k.z + (Math.random() - 0.5) * 1.2, 0.15 + Math.random() * 0.2);
+  haptic(h); sfx('punch'); h.blood = Math.min(1.5, h.blood + 0.3);
+  if (sp > 8 && part !== 'torso') {                                                             // hard punch: the part flies off
+    _tv.set(vx * 0.8, vy * 0.8 + 2, vz * 0.8); const i = +part.slice(-1);
+    if (part === 'head') ripHead(k, _tv); else if (part[0] === 'a') ripArm(k, i, _tv); else ripHand(k, i, _tv);
+    const st = k.stumps[k.stumps.length - 1]; _w.copy(st.p); st.o.updateWorldMatrix(true, false); st.o.localToWorld(_w);
+    blood(_w.x, _w.y, _w.z, dx, dy + 0.3, dz, 120, 3, 4); sfx('rip');
+    if (!k.has.head) die(k); else if (!k.has.arm[0] && !k.has.arm[1] && !k.dying) k.dying = 6;
+  }
+  if (wasDead && sp > 4) { gib(k); return; }                                                       // punching a corpse blows it apart
+  if (k.hp <= 0) { if (k.dead || k.hp < -20 || sp > 8) { gib(k); return; } die(k); }
+  if (!k.dead && !k.held) { k.scare = 4; k.fly = true; k.vx = vx * 0.5; k.vy = Math.max(2, vy * 0.5 + sp * 0.15); k.vz = vz * 0.5; }   // knocked back
+}
+function handlePunches(dt) {
+  if (!renderer.xr.isPresenting) return;
+  for (const k of monkeys) { if (k.cd[0] > 0) k.cd[0] -= dt; if (k.cd[1] > 0) k.cd[1] -= dt; }
+  for (let hi = 0; hi < 2; hi++) {
+    const h = hands[hi]; if (!h.grip.visible || h.hold || h.chunk) continue;
+    const sp = h.vel.length(); if (sp < 3.5) continue;                                          // only fast swings count
+    for (const c of chunks) if (!c.hold && c.o.position.distanceToSquared(h.W) < 0.16) { c.rest = false; c.v.set(h.vel.x + vel.x, h.vel.y + vel.y + 1, h.vel.z + vel.z).multiplyScalar(0.8); }   // kick loose parts
+    for (let mi = monkeys.length - 1; mi >= 0; mi--) {
+      const k = monkeys[mi]; if (k.cd[hi] > 0 || Math.hypot(k.x - h.W.x, k.y + 0.8 - h.W.y, k.z - h.W.z) > 1.7) continue;
+      k.root.updateMatrixWorld(true); let bp3 = null, bs = 1;
+      for (const part of PARTS) { if (!alive(k, part)) continue; const sc = partPos(k, part, _t).distanceTo(h.W) / PUNCH_R[part.replace(/\d/, '')]; if (sc < bs) { bs = sc; bp3 = part; } }
+      if (bp3) { k.cd[hi] = 0.35; punch(k, bp3, h, sp); }
+    }
+  }
+}
+let respawnT = 3, monkeyId = 100;
+function updateGore(dt) {
+  handleGrabs(); handlePunches(dt); updateBlood(dt); updateChunks(dt);
+  for (const h of hands) if (h.blood > 0) { h.blood = Math.max(0, h.blood - dt * 0.05); h.mat.color.copy(h.base).lerp(BLOODC, Math.min(1, h.blood)); }
+  if (monkeys.length < CFG.MONKEYS) { respawnT -= dt; if (respawnT <= 0) { monkeys.push(makeMonkey(monkeyId++)); respawnT = 3; } }
+}
+function stepHeldOrFlying(k, dt) {
+  k.flail += dt * 14;
+  if (k.held) { const h = k.held; k.x = h.W.x; k.y = Math.max(0, h.W.y - 0.9); k.z = h.W.z; k.vx = k.vy = k.vz = 0; }      // dangling from your hand
+  else {                                                                                                                // thrown: gravity, bounces off solids, bursts if it hits too hard
+    k.vy -= CFG.GRAVITY * dt; k.x += k.vx * dt; k.y += k.vy * dt; k.z += k.vz * dt; mp.set(k.x, k.y + 0.9, k.z);
+    for (const c of cols) {
+      const d = hitCol(c, mp, 0.45);
+      if (d > 0) {
+        k.x += _n.x * d; k.y += _n.y * d; k.z += _n.z * d; mp.set(k.x, k.y + 0.9, k.z); const vn = k.vx * _n.x + k.vy * _n.y + k.vz * _n.z;
+        if (vn < -11) { gib(k); return; }
+        if (vn < 0) { k.vx -= 1.4 * vn * _n.x; k.vy -= 1.4 * vn * _n.y; k.vz -= 1.4 * vn * _n.z; }
+      }
+    }
+    k.x = Math.max(-28, Math.min(28, k.x)); k.z = Math.max(-28, Math.min(28, k.z));
+    if (k.y <= 0) {
+      if (k.vy < -11) { gib(k); return; }
+      k.y = 0; if (k.vy < -3) { k.vy *= -0.35; k.vx *= 0.7; k.vz *= 0.7; } else { k.fly = false; k.vx = k.vy = k.vz = 0; k.scare = 3; k.wait = 0; k.hop = 0; k.root.rotation.set(0, k.yaw, 0); }
+    }
+  }
+  k.m.position.y = 0; k.amp = 0; poseArms(k, 1); poseHead(k);
+  k.root.position.set(k.x, k.y, k.z); if (k.held || k.fly) k.root.rotation.set(Math.sin(k.flail) * 0.25, k.yaw, Math.cos(k.flail * 0.8) * 0.25);
+}
+function stepDead(k, dt) {              // collapses and bleeds, then fades away
+  k.deadT += dt; const th = Math.min(1.5, k.deadT * 3);
+  k.root.rotation.set(th, k.yaw, 0); k.root.position.set(k.x, 0.05, k.z); k.m.position.y = 0; k.amp = 0; poseArms(k, 0.3); poseHead(k);
+  if (k.deadT > 16) { const sc = Math.max(0, 1 - (k.deadT - 16) / 2); k.root.scale.setScalar(sc); if (sc <= 0) { scene.remove(k.root); const ix = monkeys.indexOf(k); if (ix >= 0) monkeys.splice(ix, 1); } }
+}
+function updateMonkeys(dt) {
+  if (!monkeys.length) return;
+  pp.copy(camera.position).add(rig.position);                  // player head
+  for (let mi = monkeys.length - 1; mi >= 0; mi--) {
+    const k = monkeys[mi];
+    stumpBleed(k, dt); if (k.dying > 0 && (k.dying -= dt) <= 0) die(k);
+    applyPulls(k);
+    if (k.held || k.fly) { checkTorsoRip(k); if (monkeys[mi] !== k) continue; stepHeldOrFlying(k, dt); continue; }
+    if (k.dead) { stepDead(k, dt); continue; }
+    if (k.scare > 0) k.scare -= dt;
+    const dxp = pp.x - k.x, dzp = pp.z - k.z, dp = Math.hypot(dxp, dzp);
+    let sp = 0, dx = 0, dz = 0;
+    if (dp < 3.5 || k.scare > 0) { dx = -dxp; dz = -dzp; sp = 5.5; k.wait = 0; k.timer = 0; if (k.hop <= 0 && Math.random() < 0.03) k.hop = HOP_T; }   // scared: sprint away, hopping
+    else if (k.wait > 0) { k.wait -= dt; if (Math.random() < 0.01 && k.hop <= 0) k.hop = HOP_T; }                                        // idle, sometimes jumps
+    else {
+      dx = k.tx - k.x; dz = k.tz - k.z;
+      if (Math.hypot(dx, dz) < 0.6 || (k.timer -= dt) < 0) { const t = freeSpot(); if (t) { k.tx = t[0]; k.tz = t[1]; } k.wait = 1 + Math.random() * 3; k.timer = 6 + Math.random() * 4; }
+      else { sp = 3.2; if (k.hop <= 0 && Math.random() < 0.004) k.hop = HOP_T; }
+    }
+    if (k.pulls.length) { sp = 0; k.hop = 0; }                    // being pulled on: can't run
+    if (sp > 0) {
+      const ty = Math.atan2(dx, dz), da = ((ty - k.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+      k.yaw = (k.yaw + da * Math.min(1, dt * 8)) % (Math.PI * 2); k.x += Math.sin(k.yaw) * sp * dt; k.z += Math.cos(k.yaw) * sp * dt; k.phase += sp * dt * 2.6;
+    }
+    k.x = Math.max(-28, Math.min(28, k.x)); k.z = Math.max(-28, Math.min(28, k.z));
+    mp.set(k.x, 0.6, k.z);                                      // slide around trees, pillars, boulders...
+    for (const c of cols) { const d = hitCol(c, mp, 0.42); if (d > 0) { k.x += _n.x * d; k.z += _n.z * d; mp.set(k.x, 0.6, k.z); } }
+    k.amp += ((sp > 0 ? 1 : 0) - k.amp) * Math.min(1, dt * 8);
+    let hy = 0, air = 0; if (k.hop > 0) { k.hop -= dt; const ph = 1 - Math.max(0, k.hop) / HOP_T; hy = Math.sin(ph * Math.PI) * 0.7; air = Math.min(1, hy / 0.3); }
+    const bob = Math.abs(Math.sin(k.phase)) * 0.06 * k.amp; k.m.position.y = bob + hy;
+    poseArms(k, air); poseHead(k);
+    let rel = 0; if (dp < 12 && dp >= 3.5) rel = Math.max(-1.2, Math.min(1.2, ((Math.atan2(dxp, dzp) - k.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI));   // curious: look at you
+    if (k.has.head) k.head.rotation.y += (rel - k.head.rotation.y) * Math.min(1, dt * 6);
+    k.root.position.set(k.x, 0, k.z); k.root.rotation.y = k.yaw;
+  }
+}
+const _up = new THREE.Vector3(0, 1, 0);
+
 // ---------- hands ----------
 const hands = [0, 1].map(i => {
   const grip = renderer.xr.getControllerGrip(i), ctrl = renderer.xr.getController(i);
-  rig.add(grip, ctrl);
+  const vis = new THREE.Group(); vis.visible = false; rig.add(grip, ctrl, vis);   // vis = the visible (stretched) hand
   const m = new THREE.MeshStandardMaterial({ color: i ? 0xff7a45 : 0x45a8ff, roughness: 0.55 });
-  grip.add(new THREE.Mesh(new THREE.IcosahedronGeometry(0.06, 3), m));
-  for (let k = -1; k <= 1; k++) { const f = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.07), m); f.position.set(k * 0.025, 0, -0.07); grip.add(f); }
-  const h = { grip, mat: m, prev: new THREE.Vector3(), vel: new THREE.Vector3(), W: new THREE.Vector3(), has: false, touch: false, gp: null };
+  vis.add(new THREE.Mesh(new THREE.IcosahedronGeometry(0.06, 3), m));
+  for (let k = -1; k <= 1; k++) { const f = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.07), m); f.position.set(k * 0.025, 0, -0.07); vis.add(f); }
+  const h = { grip, vis, L: new THREE.Vector3(), mat: m, prev: new THREE.Vector3(), vel: new THREE.Vector3(), W: new THREE.Vector3(), has: false, touch: false, gp: null, hold: null, chunk: null, blood: 0, base: m.color.clone() };
   ctrl.addEventListener('connected', e => { h.gp = e.data.gamepad; h.has = false; });
   return h;
 });
@@ -367,8 +729,9 @@ function updateBody() {
   torso.visible = true;
   torso.position.set(hd.x + rp.x, hd.y + rp.y - TORSO_DROP, hd.z + rp.z); torso.rotation.y = bodyYaw;
   for (const h of hands) {
-    h.arm.visible = h.grip.visible; if (!h.grip.visible) continue;
-    _s.copy(h.grip.position).add(rp); shoulderOf(h, _s, _sh);
+    h.arm.visible = h.grip.visible; h.vis.visible = h.grip.visible; if (!h.grip.visible) continue;
+    h.vis.visible = true; h.vis.position.copy(h.L); h.vis.quaternion.copy(h.grip.quaternion);
+    _s.copy(h.L).add(rp); shoulderOf(h, _s, _sh);
     _d.copy(_s).sub(_sh); const len = _d.length() || 1;
     h.arm.position.copy(_sh); h.arm.quaternion.setFromUnitVectors(UP, _d.divideScalar(len)); h.arm.scale.set(1, len, 1);
   }
@@ -384,7 +747,8 @@ addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; cam
 
 // ---------- physics ----------
 const vel = new THREE.Vector3(), best = new THREE.Vector3(), tmp = new THREE.Vector3(), nrm = new THREE.Vector3(), hp = new THREE.Vector3();
-const ap = new THREE.Vector3();
+const ARM_LEN = 2.2;   // arm length multiplier
+const ap = new THREE.Vector3(), anc = new THREE.Vector3();
 function bodyHit(p, r, dt, fric) { // push the rig out of any solid this sphere overlaps and cancel inward velocity
   for (const c of cols) {
     const d = hitCol(c, p, r);
@@ -401,10 +765,12 @@ function physics(dt) {
   const sp = vel.length(); if (sp > CFG.MAX_SPEED) vel.multiplyScalar(CFG.MAX_SPEED / sp);
   rig.position.addScaledVector(vel, dt);
 
+  anc.copy(camera.position); anc.y -= 0.3;               // shoulder-centre anchor for arm stretching
   let bestSq = -1, contact = false;
   for (const h of hands) {
     if (!h.grip.visible) { h.has = false; h.touch = false; continue; }
-    const L = h.grip.position;                       // hand position in rig space (real arm motion)
+    h.L.copy(h.grip.position).sub(anc).multiplyScalar(ARM_LEN).add(anc);   // stretch the hand away from the shoulders by ARM_SCALE (rig space)
+    const L = h.L;
     if (!h.has) { h.prev.copy(L); h.has = true; }
     h.vel.copy(L).sub(h.prev).divideScalar(dt); h.prev.copy(L);
     h.W.copy(L).add(rig.position);                   // hand world position
@@ -430,7 +796,7 @@ function physics(dt) {
   // arms: points along shoulder->hand so forearms can't clip through solids
   if (CFG.ARM_R > 0) for (const h of hands) {
     if (!h.grip.visible) continue;
-    _s.copy(h.grip.position).add(rig.position); shoulderOf(h, _s, _sh);
+    _s.copy(h.L).add(rig.position); shoulderOf(h, _s, _sh);
     for (const t of ARM_PTS) { ap.lerpVectors(_sh, _s, t); bodyHit(ap, CFG.ARM_R, dt, false); }
   }
   if (rig.position.y < -20) { rig.position.copy(START); vel.set(0, 0, 0); }
@@ -449,10 +815,11 @@ renderer.setAnimationLoop(() => {
     rig.position.z += (-Math.cos(yaw) * f - Math.sin(yaw) * s) * 6 * dt;
     rig.position.y = Math.max(0, rig.position.y + u * 6 * dt); vel.set(0, 0, 0);
   }
+  updateMonkeys(dt); updateGore(dt);
   clouds.rotation.y += dt * 0.004;
   for (let i = 0; i < FF; i++) ffPos[i * 3 + 1] = ffBase[i] + Math.sin(t * 0.8 + ffPh[i]) * 0.4;
   ffGeo.attributes.position.needsUpdate = true;
-  if (xr) updateBody(); else { torso.visible = false; for (const h of hands) h.arm.visible = false; }
+  if (xr) updateBody(); else { torso.visible = false; for (const h of hands) { h.arm.visible = false; h.vis.visible = false; } }
   renderer.render(scene, camera);
 });
 </script>
